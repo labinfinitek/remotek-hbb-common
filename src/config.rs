@@ -71,6 +71,8 @@ lazy_static::lazy_static! {
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
     pub static ref APP_NAME: RwLock<String> = RwLock::new("Remotek".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
+    // Remotek: la chiave letta da `Config::load`, riserva di `get_key_pair`.
+    static ref LOADED_KEY_PAIR: Mutex<KeyPair> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -609,6 +611,9 @@ impl Config {
 
     fn load() -> Config {
         let mut config = Config::load_::<Config>("");
+        if !config.key_pair.0.is_empty() {
+            *LOADED_KEY_PAIR.lock().unwrap() = config.key_pair.clone();
+        }
         let mut store = false;
         if let Err(err) = Self::validate_or_decrypt_permanent_password_storage(&mut config) {
             log::error!("Failed to validate or decrypt permanent password storage: {err}");
@@ -1122,6 +1127,15 @@ impl Config {
             return p.clone();
         }
         let mut config = Config::load_::<Config>("");
+        if config.key_pair.0.is_empty() {
+            // Remotek: il file puo' non leggersi piu' (Windows che si spegne) dopo
+            // che questo processo l'ha caricato: il PC ha gia' una chiave, non se
+            // ne genera un'altra. Non da CONFIG, per il motivo scritto sopra.
+            config.key_pair = LOADED_KEY_PAIR.lock().unwrap().clone();
+            if !config.key_pair.0.is_empty() {
+                log::warn!("Key pair not readable from config file, using the loaded one");
+            }
+        }
         if config.key_pair.0.is_empty() {
             log::info!("Generated new keypair for id: {}", config.id);
             let (pk, sk) = sign::gen_keypair();
@@ -3557,6 +3571,24 @@ mod tests {
             assert_eq!(stored_id, updated_id);
             assert_eq!(Config::get().id, updated_id);
         });
+    }
+
+    #[test]
+    fn test_key_pair_survives_unreadable_config_file() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file_(""));
+        // La chiave gia' in uso, cosi' i test in parallelo vedono sempre la stessa.
+        let key_pair = Config::get_key_pair();
+        let mut cfg = Config::default();
+        cfg.id = "123456789".to_owned();
+        cfg.key_pair = key_pair.clone();
+        Config::store_(&cfg, "");
+        assert_eq!(Config::load().key_pair, key_pair);
+
+        fs::remove_file(Config::file_("")).unwrap();
+        *KEY_PAIR.lock().unwrap() = None;
+
+        assert_eq!(Config::get_key_pair(), key_pair);
     }
 
     #[test]
